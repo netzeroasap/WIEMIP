@@ -1,7 +1,7 @@
 """
 Factory functions for the land beta and gamma models, using the
 (B, tau, rho, eta_p / delta_p, omega_p) hierarchy of PAPERS/LandBayes.pdf
-as implemented in bayes.builders.
+as implemented in wiemip.builders.
 
 (Copied from TCRE_ASSESSMENT/bayes/new_models.py; the ocean models have
 been removed. The emergent constraint is optional in build_gamma_land_model.)
@@ -57,7 +57,7 @@ import pymc as pm
 import pytensor.tensor as pt
 import xarray as xr
 
-from bayes import builders
+from . import builders
 
 
 # ── Prior translators ────────────────────────────────────────────────────
@@ -396,7 +396,7 @@ def build_beta_land_model(cmip_beta_land, lookup_table, priors, process_factoria
         If given, the deprecated priors["nitrogen_obs"] is ignored.
     factorials : xr.Dataset, optional
         WIEMIP on/off experiments, as returned by
-        utils.read_wiemip_sheet.read_wiemip_factorials() (the whole
+        wiemip.read_wiemip_sheet.read_wiemip_factorials() (the whole
         read_wiemip_sheet() Dataset can be passed). Not the same as
         process_factorial (the older CMIP-style estimates).
     factorial_exact : bool, default False
@@ -674,7 +674,7 @@ def build_gamma_land_model(
 
     factorials : xr.Dataset, optional
         WIEMIP on/off experiments, as returned by
-        utils.read_wiemip_sheet.read_wiemip_factorials() (the whole
+        wiemip.read_wiemip_sheet.read_wiemip_factorials() (the whole
         read_wiemip_sheet() Dataset can be passed). Not the same as
         process_factorial (the older CMIP-style estimates).
     factorial_exact : bool, default False
@@ -698,7 +698,7 @@ def build_gamma_land_model(
         emergent relationship between gamma_land_tropics and the
         interannual variability (IAV) of the CO2 growth rate (Cox et al.
         2013); see add_emergent_constraint. E.g.
-        utils.read_wiemip_sheet.read_gamma_iav(). Must contain
+        wiemip.read_wiemip_sheet.read_gamma_iav(). Must contain
             gamma_land_iav        (model)  simulated IAV sensitivity
             gamma_land_iav_se     (model)  its standard error
             gamma_land_iav_obs    ()       observed value
@@ -1007,7 +1007,7 @@ def add_factorial_information(model, factorials, quantity="beta_land",
         build_gamma_land_model (quantity="gamma_land").
     factorials : xr.Dataset
         On a `factorial` dimension, as returned by
-        utils.read_wiemip_sheet.read_wiemip_factorials() (the whole
+        wiemip.read_wiemip_sheet.read_wiemip_factorials() (the whole
         read_wiemip_sheet() Dataset can be passed). Uses log_beta_ratio, or
         gamma_diff_tropics and gamma_diff_extratropics, and the coords
         factorial_model / factorial_process.

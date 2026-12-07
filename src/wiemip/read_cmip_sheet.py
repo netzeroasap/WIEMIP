@@ -1,5 +1,10 @@
 """
-Read the shared beta/gamma Google Sheet into a single xarray Dataset.
+Read the CMIP data in the shared beta/gamma Google Sheet into a single
+xarray Dataset, exactly as TCRE_ASSESSMENT/utils/read_betagamma_sheet.py
+does (this is a copy of its data-reading part).
+
+Use this for the CMIP ESM ensemble, including the emergent-constraint (IAV)
+data; use read_wiemip_sheet for the WIEMIP land models.
 
 Sheet: https://docs.google.com/spreadsheets/d/1LZzbDUE23DCf-s3WLQidOnRoz1OkKCxO
 
@@ -23,14 +28,15 @@ land value (``beta_land``/``gamma_land``) minus the tropics.
 Observational values are stored as scalar variables (``*_obs``, ``*_obs_unc``).
 Multi-model mean/std rows are dropped (recompute them from the data).
 
-The PRIORS tab is read separately by ``read_priors_sheet()``, which
-returns the same structure as ``config.newpriors``.
+The PRIORS tab is read by ``read_priors_sheet()``, re-exported here from
+wiemip.read_wiemip_sheet (one copy of the priors parser).
 
 Usage:
-    python utils/read_betagamma_sheet.py [out.nc]
-or
-    from utils.read_betagamma_sheet import read_betagamma_sheet
-    ds = read_betagamma_sheet()
+    from wiemip.read_cmip_sheet import read_cmip_sheet, read_priors_sheet
+    ds = read_cmip_sheet()
+    gamma_model = models.build_gamma_land_model(
+        ds.gamma_tropics, ds.gamma_extratropics, ds.lookup_table,
+        read_priors_sheet().gamma_land, iav=ds)       # emergent constraint
 """
 import sys
 
@@ -243,7 +249,7 @@ def _parse_nonwiemip_factorial(df):
     return ds
 
 
-def read_betagamma_sheet(source=EXPORT_URL):
+def read_cmip_sheet(source=EXPORT_URL):
     """Return an xarray.Dataset with the tabs merged on `model`.
 
     The Non-WIEMIP factorial runs are on a separate `factorial_run`
@@ -269,134 +275,7 @@ def read_betagamma_sheet(source=EXPORT_URL):
     return ds
 
 
-# ── PRIORS tab -> config.newpriors-style namespace ──────────────────────
-# Parameters whose spec always carries an explicit "dist" key in newpriors
-# (the builders dispatch on it); elsewhere Normal / HalfNormal / Beta are
-# implied by which of mu / sigma / alpha / beta are given.
-_EXPLICIT_DIST = ("delta", "baseline", "beta")
-_IMPLIED_DIST = ("Normal", "HalfNormal", "Beta")
-# Optional columns passed through when present (e.g. HalfStudentT nu,
-# TruncatedNormal / Uniform bounds)
-_SPEC_COLS = ("mu", "sigma", "alpha", "beta", "nu", "lower", "upper")
+# Same name as in TCRE_ASSESSMENT, so code written there runs unchanged
+read_betagamma_sheet = read_cmip_sheet
 
-
-def _num(v):
-    return None if pd.isna(v) else float(v)
-
-
-def _prior_spec(row):
-    """One PRIORS row -> the value newpriors stores for that parameter."""
-    dist = str(row["distribution"]).strip()
-    if dist == "Fixed":
-        return float(row["fixed_value"])
-    vals = {c: _num(row[c]) for c in _SPEC_COLS if c in row.index and _num(row[c]) is not None}
-    if dist == "Beta":
-        return {"alpha": vals["alpha"], "beta": vals["beta"]}
-    if dist == "HalfNormal" and row["parameter"] not in _EXPLICIT_DIST:
-        return {"sigma": vals["sigma"]}
-    if dist == "Normal" and row["parameter"] not in _EXPLICIT_DIST:
-        return {"mu": vals["mu"], "sigma": vals["sigma"]}
-    return {"dist": dist, **vals}
-
-
-def _parse_priors(df):
-    """Rebuild the config.newpriors blocks from the PRIORS tab.
-
-    Row conventions (columns component, region, parameter, process,
-    distribution, mu, sigma, alpha, beta, fixed_value):
-      alpha / TCR            -> alpha["TCR_mu"], alpha["TCR_sigma"]
-      alpha / pco2_ref       -> alpha["pco2_ref"] (Fixed; default 280 ppm)
-      constant / K           -> K
-      gamma_land rows        -> gamma_land[region][...]
-      process given          -> block[parameter][process]
-      beta_land/nitrogen_obs -> {"values": [mu, ...], "sigma": sigma}
-      ocean lkj / lkj_sd     -> block["lkj"]["eta"] / ["sd_sigma"]
-      anything else          -> block[parameter]
-    """
-    h = _header_row(df, "COMPONENT")
-    tab = df.iloc[h + 1:].copy()
-    tab.columns = [str(c).strip() for c in df.iloc[h]]
-    tab = tab[tab["component"].notna()]
-    tab = tab[tab["component"].astype(str).str.strip() != ""]
-    for c in ("component", "region", "parameter", "process", "distribution"):
-        # object dtype so None survives (a float column would turn it to NaN)
-        tab[c] = tab[c].astype(object).map(lambda v: None if pd.isna(v) else str(v).strip())
-        tab[c] = tab[c].astype(object).where(tab[c].notna(), None)
-
-    out = {"alpha": {}, "beta_land": {}, "gamma_land": {}}
-    K = None
-    nobs_vals, nobs_sig = [], []
-    for _, r in tab.iterrows():
-        comp, par, proc = r["component"], r["parameter"], r["process"]
-        proc = None if proc is None or pd.isna(proc) else proc
-        if comp == "constant" and par == "K":
-            K = float(r["fixed_value"])
-            continue
-        if comp == "alpha":
-            if par == "TCR":
-                out["alpha"]["TCR_mu"] = float(r["mu"])
-                out["alpha"]["TCR_sigma"] = float(r["sigma"])
-            else:
-                out["alpha"][par] = _prior_spec(r)
-            continue
-        if comp == "beta_land" and par == "nitrogen_obs":
-            nobs_vals.append(float(r["mu"]))
-            nobs_sig.append(float(r["sigma"]))
-            continue
-        if comp == "gamma_land":
-            block = out["gamma_land"].setdefault(r["region"], {})
-        else:
-            block = out.setdefault(comp, {})
-        spec = _prior_spec(r)
-        if par == "lkj":
-            block.setdefault("lkj", {})["eta"] = spec
-        elif par == "lkj_sd":
-            block.setdefault("lkj", {})["sd_sigma"] = spec["sigma"]
-        elif proc is not None:
-            block.setdefault(par, {})[proc] = spec
-        else:
-            block[par] = spec
-
-    if K is None:
-        raise ValueError("PRIORS tab has no 'constant / K' row")
-    out["alpha"].setdefault("pco2_ref", 280.0)
-    if nobs_vals:
-        sig = nobs_sig[0] if len(set(nobs_sig)) == 1 else nobs_sig
-        out["beta_land"]["nitrogen_obs"] = {"values": nobs_vals, "sigma": sig}
-    return K, out
-
-
-def read_priors_sheet(source=EXPORT_URL):
-    """Read the PRIORS tab and return it in the form config.newpriors has.
-
-    Returns a SimpleNamespace with the same attributes as the module
-    (K, RHO, LOG_ETA_DEFAULT, BETA_PROCESSES, alpha, beta_land, gamma_land,
-    beta_ocean, gamma_ocean, joint_ocean), so it is a drop-in::
-
-        newpriors = read_priors_sheet()
-        build_beta_land_model(..., priors=newpriors.beta_land)
-
-    `source` can be the export URL (default) or a local .xlsx path.
-    RHO and LOG_ETA_DEFAULT are taken from beta_land (rho, first eta).
-    """
-    from types import SimpleNamespace
-
-    df = pd.read_excel(source, sheet_name="PRIORS", header=None)
-    K, blocks = _parse_priors(df)
-    bl = blocks.get("beta_land", {})
-    eta = bl.get("eta", {})
-    return SimpleNamespace(
-        K=K,
-        RHO=dict(bl["rho"]) if "rho" in bl else None,
-        LOG_ETA_DEFAULT=dict(next(iter(eta.values()))) if eta else None,
-        BETA_PROCESSES=tuple(eta),
-        **blocks,
-    )
-
-
-if __name__ == "__main__":
-    ds = read_betagamma_sheet()
-    print(ds)
-    if len(sys.argv) > 1:
-        ds.to_netcdf(sys.argv[1])
-        print(f"wrote {sys.argv[1]}")
+from .read_wiemip_sheet import read_priors_sheet  # noqa: E402  (shared priors parser)

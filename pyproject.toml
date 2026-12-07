@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wiemip"
+version = "0.1.0"
+description = "Bayesian process-based constraints on land carbon feedbacks from CMIP and WIEMIP"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Kate Marvel" }]
+dependencies = [
+    "pymc>=5.20",
+    "pytensor>=2.30",
+    "arviz>=0.20",
+    "xarray",
+    "pandas>=2.2",
+    "numpy",
+    "matplotlib",
+    "seaborn",
+    "openpyxl",      # pandas needs it to read the sheet's .xlsx export
+]
+
+[project.urls]
+Repository = "https://github.com/netzeroasap/WIEMIP"
+
+[tool.setuptools.packages.find]
+where = ["src"]

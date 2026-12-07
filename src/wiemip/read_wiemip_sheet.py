@@ -42,7 +42,7 @@ TCRE_ASSESSMENT/utils/read_betagamma_sheet.py).
 Usage:
     python utils/read_wiemip_sheet.py [out.nc]
 or
-    from utils.read_wiemip_sheet import read_wiemip_sheet, read_priors_sheet
+    from wiemip.read_wiemip_sheet import read_wiemip_sheet, read_priors_sheet
     ds = read_wiemip_sheet()
 """
 import sys
