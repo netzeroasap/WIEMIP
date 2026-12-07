@@ -59,6 +59,7 @@ DEFAULT_LOG_ETA = {"mu": 0.0, "sigma": 0.5}
 DEFAULT_OMEGA_MULT = {"sigma": 0.25}
 DEFAULT_DELTA = {"mu": 0.0, "sigma": 50.0}
 DEFAULT_OMEGA_ADD = {"sigma": 5.0}
+DEFAULT_KAPPA = {"mu": 0.0, "sigma": 1.0}
 
 
 # ----------------------------------------------------------------------
@@ -110,6 +111,72 @@ def _lookup(lookup_table, processes, models):
     )  # (N_proc, M)
 
 
+def _pinned_entries(pinned, mult, add, models, var_name):
+    """Validate `pinned` and turn it into index arrays (see
+    build_vectorized_process_model). Returns None if nothing is pinned."""
+    if pinned is None:
+        return None
+    procs = [str(p) for p in pinned["process"]]
+    names = [str(m) for m in pinned["model"]]
+    value = np.asarray(pinned["value"], dtype=float)
+    n = len(procs)
+    if len(names) != n or value.shape != (n,):
+        raise ValueError(f"{var_name} pinned: process, model and value must have the same length")
+    if n == 0:
+        return None
+    cov = pinned.get("covariate")
+    if cov is not None:
+        cov = np.asarray(cov, dtype=float)
+        if cov.shape != (n,):
+            raise ValueError(f"{var_name} pinned: covariate must have one value per entry")
+    if not np.all(np.isfinite(value)) or (cov is not None and not np.all(np.isfinite(cov))):
+        raise ValueError(f"{var_name} pinned: values and covariate must be finite")
+    if all(p in mult for p in procs):
+        kind, plist = "multiplicative", mult
+    elif all(p in add for p in procs):
+        kind, plist = "additive", add
+    else:
+        raise ValueError(f"{var_name} pinned: processes {sorted(set(procs))} must all be "
+                         f"multiplicative {mult} or all additive {add}")
+    pairs = list(zip(procs, names))
+    dup = sorted({f"{m}/{p}" for p, m in pairs if pairs.count((p, m)) > 1})
+    if dup:
+        raise ValueError(f"{var_name} pinned: more than one exact value for {dup}")
+    models = [str(m) for m in models]
+    matched = np.array([m in models for m in names])
+    return {
+        "kind": kind,
+        "p_idx": np.array([plist.index(p) for p in procs]),
+        "m_idx": np.array([models.index(m) if m in models else 0 for m in names]),
+        "matched": matched,
+        "value": value,
+        "covariate": cov,
+        "kappa": pinned.get("kappa"),
+        "name": pinned.get("name") or f"{var_name}_pinned",
+    }
+
+
+def _apply_pinned(pin, dev_matrix, theta, common, sd_proc, kappa):
+    """Set the pinned (process, model) deviations and add their density.
+
+    dev_matrix : (N_proc, M) sampled deviations (d_m or e_m)
+    theta, common : (N_proc,) log eta_p / delta_p and the shared bias
+    sd_proc : (N_proc,) sqrt(1 - rho) * omega_p
+    """
+    p, m, hit = pin["p_idx"], pin["m_idx"], pin["matched"]
+    target = pt.as_tensor_variable(pin["value"])
+    if kappa is not None:
+        target = target - kappa * pin["covariate"]
+    dev = target - theta[p] - common[p]  # the model's own deviation, implied exactly
+    pm.Potential(
+        f"{pin['name']}_lik",
+        pt.sum(pm.logp(pm.Normal.dist(0.0, sd_proc[p]), dev)),
+    )
+    if hit.any():
+        dev_matrix = pt.set_subtensor(dev_matrix[p[hit], m[hit]], dev[hit])
+    return dev_matrix
+
+
 def build_vectorized_process_model(
     X_m,
     lookup_table=None,
@@ -126,6 +193,7 @@ def build_vectorized_process_model(
     var_name="X",
     prior_on="baseline",
     X_prior=None,
+    pinned=None,
 ):
     """
     Build the LandBayes hierarchical model for one quantity.
@@ -175,6 +243,29 @@ def build_vectorized_process_model(
         sampled explicitly.
     var_name : str
         Prefix for every variable, so several quantities can share a model.
+    pinned : dict, optional
+        Exact per-model process strengths, e.g. from on/off experiments that
+        are taken to measure a model's own process effect without error.
+        Keys:
+            "process"   : sequence of process names (multiplicative or additive)
+            "model"     : sequence of model names, same length
+            "value"     : array, the model's log eta^p_m (multiplicative) or
+                          delta^q_m (additive)
+            "covariate" : optional array; then value - kappa * covariate is
+                          pinned, with kappa ~ "kappa" (Normal spec, number,
+                          or callable; default N(0, 1))
+            "name"      : prefix for the added variables (default
+                          "<var_name>_pinned")
+        For entries whose model is in X_m, that model's deviation is SET,
+            d^p_m = value - log eta_p - d^p_common        (multiplicative)
+            e^q_m = value - delta_q   - e^q_common        (additive)
+        instead of sampled, and its hierarchical density
+        N(0, (1 - rho) omega_p^2) is added as a Potential "<name>_lik".
+        Together that is the likelihood value ~ N(theta_p + common_p,
+        (1 - rho) omega_p^2), with that model's term tied to it exactly.
+        Entries for models not in X_m get the same likelihood but tie
+        nothing (their deviation is integrated out). The process must have a
+        free omega_p > 0. At most one entry per (process, model).
 
     Returns
     -------
@@ -231,6 +322,8 @@ def build_vectorized_process_model(
     L_mult = _lookup(lookup_table, mult, models) if N_mult else None
     L_add = _lookup(lookup_table, add, models) if N_add else None
 
+    pin = _pinned_entries(pinned, mult, add, models, var_name)
+
     try:
         model = pm.modelcontext(None)
     except TypeError:
@@ -257,6 +350,10 @@ def build_vectorized_process_model(
         # when rho is held fixed (and so is not itself a model variable)
         sd_common = pm.Deterministic(f"{var_name}_sqrt_rho", pt.sqrt(rho_v))
         sd_model = pm.Deterministic(f"{var_name}_sqrt_1m_rho", pt.sqrt(1.0 - rho_v))
+
+        kappa = None
+        if pin is not None and pin["covariate"] is not None:
+            kappa = _normal(f"{pin['name']}_kappa", pin["kappa"], DEFAULT_KAPPA)
 
         u_common_raw = pm.Normal(f"{var_name}_u_common_raw", 0.0, 1.0)
         u_common = pm.Deterministic(
@@ -289,9 +386,12 @@ def build_vectorized_process_model(
             d_m_raw = pm.Normal(
                 f"{var_name}_d_m_raw", 0.0, 1.0, dims=("multiplicative_process", "model")
             )
+            d_m_expr = d_m_raw * sd_model * omega_mult[:, None]
+            if pin is not None and pin["kind"] == "multiplicative":
+                d_m_expr = _apply_pinned(pin, d_m_expr, log_eta, d_common,
+                                         sd_model * omega_mult, kappa)
             d_m = pm.Deterministic(
-                f"{var_name}_d_m",
-                d_m_raw * sd_model * omega_mult[:, None],
+                f"{var_name}_d_m", d_m_expr,
                 dims=("multiplicative_process", "model"),
             )
             log_eta_m = pm.Deterministic(
@@ -333,9 +433,12 @@ def build_vectorized_process_model(
             e_m_raw = pm.Normal(
                 f"{var_name}_e_m_raw", 0.0, 1.0, dims=("additive_process", "model")
             )
+            e_m_expr = e_m_raw * sd_model * omega_add[:, None]
+            if pin is not None and pin["kind"] == "additive":
+                e_m_expr = _apply_pinned(pin, e_m_expr, delta, e_common,
+                                         sd_model * omega_add, kappa)
             e_m = pm.Deterministic(
-                f"{var_name}_e_m",
-                e_m_raw * sd_model * omega_add[:, None],
+                f"{var_name}_e_m", e_m_expr,
                 dims=("additive_process", "model"),
             )
             delta_m = pm.Deterministic(

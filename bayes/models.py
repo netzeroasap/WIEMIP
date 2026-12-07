@@ -3,8 +3,8 @@ Factory functions for the land beta and gamma models, using the
 (B, tau, rho, eta_p / delta_p, omega_p) hierarchy of PAPERS/LandBayes.pdf
 as implemented in bayes.builders.
 
-(Copied from TCRE_ASSESSMENT/bayes/new_models.py; the emergent constraint
-and the ocean models have been removed.)
+(Copied from TCRE_ASSESSMENT/bayes/new_models.py; the ocean models have
+been removed. The emergent constraint is optional in build_gamma_land_model.)
 
 Each function takes:
   - the relevant ensemble data (e.g. WIEMIP) as an xr.DataArray
@@ -355,7 +355,10 @@ def _add_eta_factorial(model, process_factorial, esms, mult_processes, var_name=
         )
 
 
-def build_beta_land_model(cmip_beta_land, lookup_table, priors, process_factorial=None):
+def build_beta_land_model(cmip_beta_land, lookup_table, priors, process_factorial=None,
+                          factorials=None, factorial_exact=False,
+                          factorial_covariate=None, factorial_priors=None,
+                          factorial_covariate_processes=None):
     """
     Multiplicative process model for land carbon-concentration feedback (beta_L).
 
@@ -391,6 +394,26 @@ def build_beta_land_model(cmip_beta_land, lookup_table, priors, process_factoria
                              produced the estimate, or "" if independent
         NaN estimates are skipped. None -> no out-of-CMIP process data.
         If given, the deprecated priors["nitrogen_obs"] is ignored.
+    factorials : xr.Dataset, optional
+        WIEMIP on/off experiments, as returned by
+        utils.read_wiemip_sheet.read_wiemip_factorials() (the whole
+        read_wiemip_sheet() Dataset can be passed). Not the same as
+        process_factorial (the older CMIP-style estimates).
+    factorial_exact : bool, default False
+        False: the experiments are added with add_factorial_information,
+            on/off result = model's own process effect + N(0, sigma_bl^2).
+        True: on/off result = model's own process effect EXACTLY. Each
+            model's d^p_m / e^p_m is set from its experiment instead of
+            sampled (builders `pinned`), which avoids the funnel that a
+            small sigma_bl causes; sigma_bl is not used.
+    factorial_covariate : optional
+        Covariate for the kappa term, as in add_factorial_information.
+    factorial_covariate_processes : list of str, optional
+        Processes the covariate applies to (e.g. ["nitrogen", "fire"]);
+        default all. As add_factorial_information's covariate_processes.
+    factorial_priors : dict, optional
+        As add_factorial_information's `priors` ("sigma_bl", "kappa").
+        With factorial_exact=True only "kappa" is used.
 
     Only models with a finite, positive beta_land and a complete
     lookup-table entry are used; the rest are listed in a
@@ -410,6 +433,13 @@ def build_beta_land_model(cmip_beta_land, lookup_table, priors, process_factoria
     if where["prior_on"] == "baseline" and "B" not in priors:
         where["B_prior"] = _log_baseline_prior(where["B_prior"])
 
+    pinned = None
+    if factorials is not None and factorial_exact:
+        pinned = _exact_pinned(factorials, "beta_land", mult_processes,
+                               _omega(priors, "sigma_mult_struct") or {},
+                               factorial_covariate, factorial_priors,
+                               factorial_covariate_processes)
+
     model = builders.build_vectorized_process_model(
         kept["beta_land"],
         lookup,
@@ -422,7 +452,13 @@ def build_beta_land_model(cmip_beta_land, lookup_table, priors, process_factoria
         omega=_omega(priors, "sigma_mult_struct"),
         likelihood_noise=priors.get("V", 0.0),
         var_name="beta_land",
+        pinned=pinned,
     )
+
+    if factorials is not None and not factorial_exact:
+        add_factorial_information(model, factorials, "beta_land",
+                                  covariate=factorial_covariate, priors=factorial_priors,
+                                  covariate_processes=factorial_covariate_processes)
 
     if process_factorial is not None:
         if "nitrogen_obs" in priors:
@@ -565,6 +601,14 @@ def build_gamma_land_model(
     lookup_table,
     priors,
     process_factorial=None,
+    factorials=None,
+    factorial_exact=False,
+    factorial_covariate=None,
+    factorial_priors=None,
+    factorial_covariate_processes=None,
+    iav=None,
+    iav_priors=None,
+    iav_rho="shared",
 ):
     """
     Additive process model for land carbon-climate feedback (gamma_L),
@@ -628,6 +672,48 @@ def build_gamma_land_model(
         0 in the tropics, so a global permafrost estimate constrains the
         extratropics only.
 
+    factorials : xr.Dataset, optional
+        WIEMIP on/off experiments, as returned by
+        utils.read_wiemip_sheet.read_wiemip_factorials() (the whole
+        read_wiemip_sheet() Dataset can be passed). Not the same as
+        process_factorial (the older CMIP-style estimates).
+    factorial_exact : bool, default False
+        False: the experiments are added with add_factorial_information,
+            on/off result = model's own process effect + N(0, sigma_bl^2).
+        True: on/off result = model's own process effect EXACTLY. Each
+            model's d^p_m / e^p_m is set from its experiment instead of
+            sampled (builders `pinned`), which avoids the funnel that a
+            small sigma_bl causes; sigma_bl is not used.
+    factorial_covariate : optional
+        Covariate for the kappa term, as in add_factorial_information.
+    factorial_covariate_processes : list of str, optional
+        Processes the covariate applies to (e.g. ["nitrogen", "fire"]);
+        default all. As add_factorial_information's covariate_processes.
+    factorial_priors : dict, optional
+        As add_factorial_information's `priors` ("sigma_bl", "kappa").
+        With factorial_exact=True only "kappa" is used.
+
+    iav : xr.Dataset, optional (default None: no emergent constraint)
+        If given, the tropics branch is additionally constrained by the
+        emergent relationship between gamma_land_tropics and the
+        interannual variability (IAV) of the CO2 growth rate (Cox et al.
+        2013); see add_emergent_constraint. E.g.
+        utils.read_wiemip_sheet.read_gamma_iav(). Must contain
+            gamma_land_iav        (model)  simulated IAV sensitivity
+            gamma_land_iav_se     (model)  its standard error
+            gamma_land_iav_obs    ()       observed value
+            gamma_land_iav_obs_se ()       its standard error
+        Models are matched to the gamma models BY NAME; models without IAV
+        are still fitted, they just don't inform the regression. Raises if
+        no model has an IAV value.
+    iav_priors : dict, optional
+        Passed to add_emergent_constraint as `priors` (callables for "m",
+        "b", "regression_sigma").
+    iav_rho : "shared" (default), float, or {"alpha", "beta"}
+        Passed to add_emergent_constraint as `rho`: the fraction of the
+        IAV-regression residual shared by all models. "shared" reuses
+        gamma_land_tropics_rho; 0 puts the real world on the model line.
+
     Returns
     -------
     model : pm.Model
@@ -663,19 +749,46 @@ def build_gamma_land_model(
         baseline_scale="linear",
     )
 
+    pin = {"gamma_land_tropics": None, "gamma_land_extratropics": None}
+    if factorials is not None and factorial_exact:
+        for branch, kw in (("gamma_land_tropics", kw_trop),
+                           ("gamma_land_extratropics", kw_extra)):
+            pin[branch] = _exact_pinned(factorials, branch, additive_processes,
+                                        kw["omega"], factorial_covariate, factorial_priors,
+                                        factorial_covariate_processes)
+
     with pm.Model() as model:
         builders.build_vectorized_process_model(
             cmip_gamma_land_tropics,
             var_name="gamma_land_tropics",
+            pinned=pin["gamma_land_tropics"],
             **common,
             **kw_trop,
         )
         builders.build_vectorized_process_model(
             cmip_gamma_land_extratropics,
             var_name="gamma_land_extratropics",
+            pinned=pin["gamma_land_extratropics"],
             **common,
             **kw_extra,
         )
+
+        # Optional emergent constraint on the tropics
+        if iav is not None:
+            missing = [v for v in IAV_VARS if v not in iav]
+            if missing:
+                raise ValueError(f"iav is missing variables: {missing}")
+            add_emergent_constraint(
+                model,
+                latent_var_name="gamma_land_tropics",
+                observable_var_name="IAV",
+                observable_CMIP=iav["gamma_land_iav"],
+                observable_CMIP_sigma=iav["gamma_land_iav_se"],
+                observable_obs=float(iav["gamma_land_iav_obs"]),
+                observable_obs_sigma=float(iav["gamma_land_iav_obs_se"]),
+                priors=iav_priors or {},
+                rho=iav_rho,
+            )
 
         # Out-of-CMIP process estimates (data)
         if process_factorial is not None:
@@ -689,6 +802,10 @@ def build_gamma_land_model(
             model["gamma_land_tropics"] + model["gamma_land_extratropics"],
         )
 
+    if factorials is not None and not factorial_exact:
+        add_factorial_information(model, factorials, "gamma_land",
+                                  covariate=factorial_covariate, priors=factorial_priors,
+                                  covariate_processes=factorial_covariate_processes)
     return model
 
 
@@ -723,8 +840,136 @@ def _process_is_fixed(model, branch, process):
     return not (free_theta or free_omega)
 
 
+def _check_factorials(factorials, data_vars):
+    for need in list(data_vars) + ["factorial_model", "factorial_process"]:
+        if need not in factorials.variables:
+            raise ValueError(f"factorials is missing '{need}'")
+
+
+def _factorial_covariate(factorials, cov, processes=None):
+    """Covariate -> float array with one value per experiment (or None).
+
+    If `processes` is given, the covariate is set to 0 for experiments whose
+    process is not in it, so their kappa * covariate term vanishes (and a
+    missing covariate there does not cause the experiment to be skipped)."""
+    if cov is None:
+        if processes is not None:
+            warnings.warn("covariate_processes is given but there is no covariate; ignored",
+                          UserWarning, stacklevel=4)
+        return None
+    n = factorials.sizes["factorial"]
+    if isinstance(cov, str):
+        cov = factorials[cov]
+    if isinstance(cov, xr.DataArray):
+        if "factorial" not in cov.dims:
+            raise ValueError("covariate DataArray must have a 'factorial' dimension")
+        out = cov.reindex(factorial=factorials["factorial"]).values.astype(float)
+    else:
+        out = np.asarray(cov, dtype=float)
+    if out.shape != (n,):
+        raise ValueError(f"covariate must have one value per experiment ({n}), got shape {out.shape}")
+    if processes is not None:
+        if isinstance(processes, str):
+            processes = [processes]
+        wanted = {str(p).strip().lower() for p in processes}
+        procs = np.array([str(p).strip().lower() for p in factorials["factorial_process"].values])
+        unknown = wanted - set(procs)
+        if unknown:
+            warnings.warn(f"covariate_processes {sorted(unknown)} match no factorial experiment "
+                          f"(processes present: {sorted(set(procs))})", UserWarning, stacklevel=4)
+        out = np.where(np.isin(procs, list(wanted)), out, 0.0)
+    return out
+
+
+def _select_factorials(factorials, branch, data_var, quantity, kind, process_ok, covariate,
+                       covariate_processes=None):
+    """Experiments usable in one branch.
+
+    process_ok(p) returns None if process p can be used in `branch`, else the
+    reason it cannot. Skipped experiments are listed in a DroppedModelsWarning.
+    Returns a dict with labels, process, model, value, covariate (all for the
+    kept experiments), or None if none are usable.
+    """
+    labels = [str(l) for l in factorials["factorial"].values]
+    w_names = [str(m) for m in factorials["factorial_model"].values]
+    procs = [str(p).strip().lower() for p in factorials["factorial_process"].values]
+    y = factorials[data_var].values.astype(float)
+    cov = _factorial_covariate(factorials, covariate, covariate_processes)
+
+    skipped, keep = {}, []
+    for i in range(len(labels)):
+        reasons = []
+        why = process_ok(procs[i])
+        if why:
+            reasons.append(why)
+        if not np.isfinite(y[i]):
+            reasons.append(f"{data_var} is NaN")
+        if cov is not None and not np.isfinite(cov[i]):
+            reasons.append("covariate is NaN")
+        if reasons:
+            skipped[labels[i]] = reasons
+        else:
+            keep.append(i)
+    if skipped:
+        lines = "\n".join(f"  - {l}: {'; '.join(r)}" for l, r in skipped.items())
+        warnings.warn(
+            f"{branch} factorials: using {len(keep)} experiments, skipped {len(skipped)}:\n{lines}",
+            DroppedModelsWarning,
+            stacklevel=3,
+        )
+    if not keep:
+        warnings.warn(f"{branch} factorials: no usable experiments", DroppedModelsWarning,
+                      stacklevel=3)
+        return None
+    return {
+        "labels": [labels[i] for i in keep],
+        "process": [procs[i] for i in keep],
+        "model": [w_names[i] for i in keep],
+        "value": y[keep],
+        "covariate": None if cov is None else cov[keep],
+    }
+
+
+def _pinned_from_factorials(factorials, branch, data_var, quantity, kind, processes,
+                            omega, covariate, kappa, covariate_processes=None):
+    """`pinned` argument for builders.build_vectorized_process_model
+    (factorial_exact=True). A process can be pinned only if its omega is not
+    fixed at 0 in this branch."""
+    def ok(p):
+        if p not in processes:
+            return f"'{p}' is not a {kind} process of {quantity}"
+        if isinstance(omega.get(p), (int, float)) and float(omega[p]) == 0.0:
+            return f"'{p}' is switched off (omega fixed at 0) in {branch}"
+        return None
+    sel = _select_factorials(factorials, branch, data_var, quantity, kind, ok, covariate,
+                             covariate_processes)
+    if sel is None:
+        return None
+    return {"process": sel["process"], "model": sel["model"], "value": sel["value"],
+            "covariate": sel["covariate"], "kappa": kappa, "name": f"{branch}_factorial"}
+
+
+def _exact_pinned(factorials, branch, processes, omega, covariate, priors,
+                  covariate_processes=None):
+    """builders `pinned` for one branch, for factorial_exact=True."""
+    quantity = "beta_land" if branch == "beta_land" else "gamma_land"
+    branches, kind = FACTORIAL_QUANTITIES[quantity]
+    data_var = dict(branches)[branch]
+    _check_factorials(factorials, [data_var])
+    region = REGION_OF_BRANCH.get(branch)
+    priors = priors or {}
+    if "sigma_bl" in priors:
+        warnings.warn("factorial_exact=True: factorial_priors['sigma_bl'] is ignored "
+                      "(exact means sigma_bl = 0).", UserWarning, stacklevel=3)
+    return _pinned_from_factorials(
+        factorials, branch, data_var, quantity, kind, list(processes), omega,
+        _for_region(covariate, region), _for_region(priors.get("kappa"), region),
+        covariate_processes,
+    )
+
+
 def add_factorial_information(model, factorials, quantity="beta_land",
-                              covariate=None, priors=None):
+                              covariate=None, priors=None, covariate_processes=None):
     """
     Add WIEMIP on/off factorial experiments to a beta_land or gamma_land
     model as data on each land model's own process strength.
@@ -773,6 +1018,11 @@ def add_factorial_information(model, factorials, quantity="beta_land",
         value per experiment. For gamma_land, a dict {"tropics": ...,
         "extratropics": ...} gives each region its own covariate; otherwise
         the same covariate is used in both regions (each with its own kappa).
+    covariate_processes : None (default) or list of process names
+        Processes whose experiments get the kappa * covariate term, e.g.
+        ["nitrogen", "fire"]. Experiments of other processes have the
+        covariate set to 0 (no kappa term, and a NaN covariate does not drop
+        them). None: all processes. kappa is shared by the listed processes.
     priors : dict, optional
         "sigma_bl": number (fixed) | {"sigma": s} for HalfNormal(s) | callable.
             Default HalfNormal(0.1) for beta_land (log units), HalfNormal(5)
@@ -797,74 +1047,32 @@ def add_factorial_information(model, factorials, quantity="beta_land",
         if f"{b}_sqrt_1m_rho" not in model.named_vars:
             raise ValueError(f"{quantity}: model has no '{b}' branch "
                              f"(build it with build_{quantity}_model)")
-    for need in [d for _, d in branches] + ["factorial_model", "factorial_process"]:
-        if need not in factorials.variables:
-            raise ValueError(f"factorials is missing '{need}'")
-
-    labels = [str(l) for l in factorials["factorial"].values]
-    n = len(labels)
-    w_names = [str(m) for m in factorials["factorial_model"].values]
-    procs = [str(p).strip().lower() for p in factorials["factorial_process"].values]
+    _check_factorials(factorials, [d for _, d in branches])
     esms = [str(m) for m in model.coords["model"]]
     proc_dim = "multiplicative_process" if kind == "multiplicative" else "additive_process"
     model_procs = list(model.coords.get(proc_dim, []))
 
-    def as_array(cov):
-        if cov is None:
-            return None
-        if isinstance(cov, str):
-            cov = factorials[cov]
-        if isinstance(cov, xr.DataArray):
-            if "factorial" not in cov.dims:
-                raise ValueError("covariate DataArray must have a 'factorial' dimension")
-            out = cov.reindex(factorial=factorials["factorial"]).values.astype(float)
-        else:
-            out = np.asarray(cov, dtype=float)
-        if out.shape != (n,):
-            raise ValueError(f"covariate must have one value per experiment ({n}), got shape {out.shape}")
-        return out
-
     for branch, data_var in branches:
         region = REGION_OF_BRANCH.get(branch)
-        y = factorials[data_var].values.astype(float)
-        cov = as_array(_for_region(covariate, region))
 
-        # ---- which experiments to use in this branch
-        skipped, keep = {}, []
-        for i in range(n):
-            reasons = []
-            if procs[i] not in model_procs:
-                reasons.append(f"'{procs[i]}' is not a {kind} process of {quantity}")
-            elif _process_is_fixed(model, branch, procs[i]):
-                reasons.append(f"'{procs[i]}' is switched off (fixed) in {branch}")
-            if not np.isfinite(y[i]):
-                reasons.append(f"{data_var} is NaN")
-            if cov is not None and not np.isfinite(cov[i]):
-                reasons.append("covariate is NaN")
-            if reasons:
-                skipped[labels[i]] = reasons
-            else:
-                keep.append(i)
-        if skipped:
-            lines = "\n".join(f"  - {l}: {'; '.join(r)}" for l, r in skipped.items())
-            warnings.warn(
-                f"{branch} factorials: using {len(keep)} experiments, skipped {len(skipped)}:\n{lines}",
-                DroppedModelsWarning,
-                stacklevel=2,
-            )
-        if not keep:
-            warnings.warn(f"{branch} factorials: no usable experiments", DroppedModelsWarning,
-                          stacklevel=2)
+        def ok(p, branch=branch):
+            if p not in model_procs:
+                return f"'{p}' is not a {kind} process of {quantity}"
+            if _process_is_fixed(model, branch, p):
+                return f"'{p}' is switched off (fixed) in {branch}"
+            return None
+        sel = _select_factorials(factorials, branch, data_var, quantity, kind, ok,
+                                 _for_region(covariate, region), covariate_processes)
+        if sel is None:
             continue
-        keep = np.array(keep)
-
-        p_idx = np.array([model_procs.index(procs[i]) for i in keep])
-        matched = np.array([w_names[i] in esms for i in keep])
-        m_idx = np.array([esms.index(w_names[i]) if w_names[i] in esms else 0 for i in keep])
+        cov = sel["covariate"]
+        p_idx = np.array([model_procs.index(p) for p in sel["process"]])
+        matched = np.array([w in esms for w in sel["model"]])
+        m_idx = np.array([esms.index(w) if w in esms else 0 for w in sel["model"]])
 
         coord = f"{branch}_factorial"
         with model:
-            model.add_coords({coord: [labels[i] for i in keep]})
+            model.add_coords({coord: sel["labels"]})
 
             # ---- model-specific process strength, and integrated-out variance
             if kind == "multiplicative":
@@ -882,7 +1090,7 @@ def add_factorial_information(model, factorials, quantity="beta_land",
                 kappa = builders._normal(f"{branch}_factorial_kappa",
                                          _for_region(priors.get("kappa"), region),
                                          DEFAULT_FACTORIAL_KAPPA)
-                mu = mu + kappa * cov[keep]
+                mu = mu + kappa * cov
             sigma_bl = builders._halfnormal(f"{branch}_factorial_sigma_bl",
                                             _for_region(priors.get("sigma_bl"), region),
                                             DEFAULT_FACTORIAL_SIGMA_BL[quantity])
@@ -891,7 +1099,198 @@ def add_factorial_information(model, factorials, quantity="beta_land",
                 f"{branch}_factorial_lik",
                 mu=mu,
                 sigma=pt.sqrt(sigma_bl ** 2 + var_ind),
-                observed=y[keep],
+                observed=sel["value"],
                 dims=coord,
             )
     return model
+
+
+# ── Emergent constraint ──────────────────────────────────────────────────
+
+IAV_VARS = ("gamma_land_iav", "gamma_land_iav_se",
+            "gamma_land_iav_obs", "gamma_land_iav_obs_se")
+
+
+def add_emergent_constraint(
+    model,
+    latent_var_name,
+    observable_var_name,
+    observable_CMIP,
+    observable_CMIP_sigma,
+    observable_obs,
+    observable_obs_sigma,
+    priors={},
+    rho="shared",
+):
+    """
+    Add an emergent constraint submodel to an existing model.
+
+    The regression residual of each ESM, relative to the real world's
+    relationship, is split into a part shared by all ESMs and a part
+    specific to each one, as for the baseline and processes in builders:
+
+        Y_m   = m X_m + b + c_common + e_m + eps_m
+        Y_obs = m X   + b            + eps_obs
+        c_common ~ N(0, rho sigma_Y^2),   e_m ~ N(0, (1 - rho) sigma_Y^2)
+
+    eps_m / eps_obs are the per-model / observational errors. c_common cannot
+    be identified, so it is absorbed into the intercept and integrated out
+    of the real-world term:
+
+        observable_CMIP ~ Normal(m * latent_var_CMIP + b,
+                                 sqrt((1 - rho) sigma_Y^2 + observable_CMIP_sigma^2))
+        observable_obs  ~ Normal(m * X_true + b,
+                                 sqrt(rho sigma_Y^2 + observable_obs_sigma^2))
+
+    sigma_Y (`regression_sigma_<name>`) is the TOTAL residual scale; the
+    scatter of the ESMs about their line is sqrt(1 - rho) sigma_Y
+    (`sigma_<name>_CMIP_scatter`). Special cases:
+        rho = 0    real world lies on the CMIP line (Cox et al. 2013 style)
+        rho = 0.5  real world exchangeable with the ESMs
+        rho -> 1   CMIP scatter says little about the real-world offset
+
+   Adapted from CMIP_BAYES/bayes
+
+    Parameters
+    ----------
+    model : pm.Model
+        Existing PyMC model exposing the latent variable `latent_var_name`
+        and its per-model counterpart `{latent_var_name}_CMIP` (dims
+        "model"), e.g. as built by a correlated random-effects model. 
+    latent_var_name : str
+        Name of the latent variable already present in `model`.
+    observable_var_name : str
+        Name used to build the new variables in this submodel
+        (e.g. "AMOC").
+    observable_CMIP : xr.DataArray, dims ("model",)
+        CMIP-simulated values of the observable. May cover only a subset
+        of `model`'s models -- it is reindexed against `model.coords["model"]`
+        and missing models are masked out.
+    observable_CMIP_sigma : float or xr.DataArray, dims ("model",)
+        Per-model uncertainty on the simulated observable. Pass a scalar
+        to share one value across all models, or an xr.DataArray aligned
+        with `observable_CMIP` (same "model" coordinate) for per-model
+        values.
+    observable_obs : float
+        Observed (real-world) value of the observable.
+    observable_obs_sigma : float
+        Observational uncertainty on `observable_obs`.
+    priors : dict, optional
+        Optional callable prior constructors keyed by "m", "b", and
+        "regression_sigma". If a key is absent, default weakly
+        informative priors are used.
+    rho : "shared" (default), float, or {"alpha", "beta"}
+        Fraction of the regression residual shared by all ESMs.
+        "shared" reuses the host model's rho for `latent_var_name` (needs
+        `{latent_var_name}_sqrt_rho`, as built by
+        builders.build_vectorized_process_model). A number holds it
+        fixed (rho=0 reproduces the old behaviour). A dict gives it its own
+        Beta(alpha, beta) prior, `rho_<observable_var_name>`.
+    """
+
+    with model:
+        # Inherit X_true and X_m from the host model
+        X_true = model[f"{latent_var_name}"]
+        X_m = model[f"{latent_var_name}_CMIP"]
+
+        # Emergent constraint may be calculated on a subset of models
+        # Reindex to align
+        observable_CMIP = observable_CMIP.reindex(
+            model=model.coords["model"],
+            fill_value=np.nan,
+        )
+
+        # Only grab the models that have simulated observables
+        mask = ~np.isnan(observable_CMIP.values)
+        if not mask.any():
+            raise ValueError(
+                f"emergent constraint '{observable_var_name}': none of the models in "
+                f"'{latent_var_name}' ({', '.join(map(str, model.coords['model']))}) have "
+                "a value of the observable, so the regression cannot be fitted. "
+                "Models are matched by name."
+            )
+
+        # observable_CMIP_sigma can be shared across models (scalar) or
+        # given per model (xr.DataArray aligned like observable_CMIP)
+        if np.isscalar(observable_CMIP_sigma):
+            cmip_sigma_masked = float(observable_CMIP_sigma)
+        else:
+            observable_CMIP_sigma = observable_CMIP_sigma.reindex(
+                model=model.coords["model"],
+                fill_value=np.nan,
+            )
+            # also drop models whose uncertainty is missing
+            mask = mask & np.isfinite(observable_CMIP_sigma.values)
+            cmip_sigma_masked = observable_CMIP_sigma[mask].values
+        if mask.sum() < 3:
+            warnings.warn(
+                f"emergent constraint '{observable_var_name}': only {int(mask.sum())} "
+                "model(s) have the observable; the regression is barely constrained.",
+                UserWarning, stacklevel=3,
+            )
+
+        # ===== Regression parameters =====
+        if "m" in priors:
+            m = priors["m"](f"m_{observable_var_name}")
+        else:
+            m = pm.Normal(f"m_{observable_var_name}", 0, 5)
+
+        if "b" in priors:
+            b = priors["b"](f"b_{observable_var_name}")
+        else:
+            b = pm.Normal(f"b_{observable_var_name}", 0, 5)
+
+        if "regression_sigma" in priors:
+            sigma_Y = priors["regression_sigma"](f"regression_sigma_{observable_var_name}")
+        else:
+            # Total residual scale (shared + model-specific)
+            sigma_Y = pm.HalfNormal(f"regression_sigma_{observable_var_name}", 3.0)
+
+        # ===== Shared fraction of the regression residual =====
+        if isinstance(rho, str):
+            if rho != "shared":
+                raise ValueError("rho must be 'shared', a number, or {'alpha', 'beta'}.")
+            sqrt_rho_name = f"{latent_var_name}_sqrt_rho"
+            if sqrt_rho_name not in model.named_vars:
+                raise ValueError(
+                    f"rho='shared' needs '{sqrt_rho_name}' in the host model "
+                    "(built by builders.build_vectorized_process_model); "
+                    "pass a number or {'alpha', 'beta'} instead."
+                )
+            rho_v = model[sqrt_rho_name] ** 2
+        elif isinstance(rho, dict):
+            rho_v = pm.Beta(f"rho_{observable_var_name}",
+                            alpha=rho["alpha"], beta=rho["beta"])
+        else:
+            rho_v = float(rho)
+            if not 0.0 <= rho_v <= 1.0:
+                raise ValueError("rho must be in [0, 1].")
+
+        # Scatter of the ESMs about their line (model-specific part only)
+        sigma_scatter = pm.Deterministic(
+            f"sigma_{observable_var_name}_CMIP_scatter",
+            pm.math.sqrt(1.0 - rho_v) * sigma_Y,
+        )
+
+        # Assume regression scatter and per-model simulated-observable uncertainty are independent sources of error
+        sigma_total = pm.Deterministic(
+            f"sigma_{observable_var_name}_CMIP_total",
+            pm.math.sqrt(sigma_scatter ** 2 + cmip_sigma_masked ** 2),
+        )
+
+        # ===== Emergent relationship in the ensemble =====
+        pm.Normal(
+            f"{observable_var_name}_CMIP_lik",
+            mu=m * X_m[mask] + b,
+            sigma=sigma_total,
+            observed=observable_CMIP[mask].values,
+        )
+
+        # ===== Real-world emergent constraint =====
+        # Shared residual c_common ~ N(0, rho sigma_Y^2), integrated out
+        pm.Normal(
+            f"{observable_var_name}_obs_lik",
+            mu=m * X_true + b,
+            sigma=pm.math.sqrt(rho_v * sigma_Y ** 2 + observable_obs_sigma ** 2),
+            observed=observable_obs,
+        )
