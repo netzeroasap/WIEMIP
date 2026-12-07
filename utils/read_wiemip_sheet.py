@@ -23,8 +23,18 @@ Beta is GLOBAL, gamma is REGIONAL:
   - gamma_diff_tropics      = gamma_on - gamma_off, 30S-30N   (delta_p,w, tropics)
   - gamma_diff_extratropics = gamma_on - gamma_off, outside 30S-30N
   - gamma_diff              = tropics + extratropics (global, derived)
+  - cveg_on, cveg_off       vegetation carbon with the process on / off (PgC,
+                            global); only in blocks that have these columns
+                            (currently nitrogen and fire), NaN elsewhere
+  - log_cveg_ratio          = log(cveg_on / cveg_off), computed here
+  - log_cveg_ratio_sheet    the sheet's own "log cVeg ratio" column; a warning
+                            lists experiments where it disagrees with the
+                            computed value
 Factorial model names are mapped onto the baseline-tab names (see
 ``_match_model``); ``factorial_in_baseline`` flags the ones that matched.
+
+The gamma_land_iav tab (emergent-constraint data, CMIP ESMs) is read
+separately by ``read_gamma_iav()``.
 
 The PRIORS tab is read separately by ``read_priors_sheet()`` (unchanged from
 TCRE_ASSESSMENT/utils/read_betagamma_sheet.py).
@@ -36,6 +46,7 @@ or
     ds = read_wiemip_sheet()
 """
 import sys
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -57,12 +68,20 @@ FACTORIAL_PROCESSES = {
     "nitrogen": "nitrogen",
     "dynamic veg": "veg",
 }
-# Column headers within each block
+# Column headers within each block (required in every block)
 FACTORIAL_COLUMNS = {
     "global eta": "eta",
     "tropical delta": "gamma_diff_tropics",
     "extratropical delta": "gamma_diff_extratropics",
 }
+# Optional columns: NaN for blocks that do not have them
+FACTORIAL_OPTIONAL_COLUMNS = {
+    "cveg on (pgc)": "cveg_on",
+    "cveg off (pgc)": "cveg_off",
+    "log cveg ratio": "log_cveg_ratio_sheet",
+}
+# Tolerance for the sheet's log cVeg ratio vs log(cveg_on / cveg_off)
+CVEG_RATIO_TOL = 1e-3
 # Known spelling differences between tabs, after _norm_name()
 NAME_ALIASES = {"lpxbem": "lpxbern"}
 
@@ -197,6 +216,8 @@ def _parse_wiemip_factorials(df, baseline_models=()):
         while c < df.shape[1] and header.iloc[c] != "":
             if header.iloc[c] in FACTORIAL_COLUMNS:
                 col[FACTORIAL_COLUMNS[header.iloc[c]]] = c
+            elif header.iloc[c] in FACTORIAL_OPTIONAL_COLUMNS:
+                col[FACTORIAL_OPTIONAL_COLUMNS[header.iloc[c]]] = c
             c += 1
         missing = [k for k, v in FACTORIAL_COLUMNS.items() if v not in col]
         if missing:
@@ -206,7 +227,9 @@ def _parse_wiemip_factorials(df, baseline_models=()):
             if name == "":
                 break
             vals = {v: _to_float(pd.Series([df.iat[r, cc]])).iloc[0] for v, cc in col.items()}
-            if any(np.isfinite(x) for x in vals.values()):
+            for v in FACTORIAL_OPTIONAL_COLUMNS.values():
+                vals.setdefault(v, np.nan)
+            if any(np.isfinite(vals[v]) for v in FACTORIAL_COLUMNS.values()):
                 rows.append({"name": name, "process": proc, "variant": variant, **vals})
 
     if not rows:
@@ -219,6 +242,20 @@ def _parse_wiemip_factorials(df, baseline_models=()):
     if len(set(labels)) != len(labels):
         dup = sorted({l for l in labels if labels.count(l) > 1})
         raise ValueError(f"{FACTORIAL_TAB}: duplicate model/process entries {dup}")
+
+    cv_on = tab["cveg_on"].values.astype(float)
+    cv_off = tab["cveg_off"].values.astype(float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cv_ratio = np.where((cv_on > 0) & (cv_off > 0), np.log(cv_on / cv_off), np.nan)
+    cv_sheet = tab["log_cveg_ratio_sheet"].values.astype(float)
+    off = np.isfinite(cv_ratio) & np.isfinite(cv_sheet) & (np.abs(cv_ratio - cv_sheet) > CVEG_RATIO_TOL)
+    if off.any():
+        lines = "\n".join(f"  - {labels[i]}: sheet {cv_sheet[i]:+.4f}, "
+                          f"log({cv_on[i]:g}/{cv_off[i]:g}) = {cv_ratio[i]:+.4f}"
+                          for i in np.flatnonzero(off))
+        warnings.warn(f"{FACTORIAL_TAB}: 'log cVeg ratio' disagrees with log(cVeg on / cVeg off); "
+                      f"using the computed value (log_cveg_ratio):\n{lines}",
+                      UserWarning, stacklevel=3)
 
     eta = tab["eta"].values.astype(float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -244,6 +281,15 @@ def _parse_wiemip_factorials(df, baseline_models=()):
             "gamma_diff": ("factorial", trop + extra,
                            {**attrs("PgC/K", "gamma_on - gamma_off: estimate of delta_p,w", "global"),
                             "derived": "gamma_diff_tropics + gamma_diff_extratropics"}),
+            "cveg_on": ("factorial", cv_on,
+                        attrs("PgC", "vegetation carbon, process on", "global")),
+            "cveg_off": ("factorial", cv_off,
+                         attrs("PgC", "vegetation carbon, process off", "global")),
+            "log_cveg_ratio": ("factorial", cv_ratio,
+                               {**attrs("1", "log(cveg_on / cveg_off)", "global"),
+                                "derived": "log(cveg_on / cveg_off)"}),
+            "log_cveg_ratio_sheet": ("factorial", cv_sheet,
+                                     attrs("1", "log cVeg ratio as given in the sheet", "global")),
         },
         coords={
             "factorial": labels,
@@ -289,6 +335,56 @@ def read_wiemip_sheet(source=EXPORT_URL):
         join="outer", combine_attrs="drop_conflicts",
     )
     ds.attrs["source"] = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}"
+    return ds
+
+
+IAV_TAB = "gamma_land_iav"
+
+
+def _parse_gamma_iav(df):
+    h = _header_row(df)
+    body = df.iloc[h + 1:].dropna(subset=[0])
+    names = body.iloc[:, 0].astype(str).str.strip()
+    is_obs = names.str.upper() == "OBS"
+    mod, obs = body[~is_obs], body[is_obs]
+
+    units = "GtC/yr/K"
+    ds = xr.Dataset(
+        {
+            "gamma_land_iav": ("model", _to_float(mod.iloc[:, 1]).values,
+                               {"units": units, "long_name": "land gamma from IAV"}),
+            "gamma_land_iav_se": ("model", _to_float(mod.iloc[:, 2]).values,
+                                  {"units": units,
+                                   "long_name": "std. error of dCO2 vs dT regression"}),
+            "gamma_land_iav_comment": ("model", mod.iloc[:, 3].fillna("").astype(str).values),
+        },
+        coords={"model": names[~is_obs].values},
+    )
+    if len(obs):
+        ds["gamma_land_iav_obs"] = ((), float(_to_float(obs.iloc[:, 1]).iloc[0]), {"units": units})
+        ds["gamma_land_iav_obs_se"] = ((), float(_to_float(obs.iloc[:, 2]).iloc[0]), {"units": units})
+    return ds
+
+
+def read_gamma_iav(source=EXPORT_URL):
+    """Read the gamma_land_iav tab (emergent-constraint data for the tropical
+    land carbon-climate feedback, Cox et al. 2013 style).
+
+    Returns a Dataset on its own `model` dimension (NOT merged into
+    read_wiemip_sheet(), because the models are CMIP ESMs, not WIEMIP land
+    models):
+        gamma_land_iav        (model)  sensitivity of the CO2 growth rate to
+                                       tropical temperature IAV (GtC/yr/K)
+        gamma_land_iav_se     (model)  its standard error
+        gamma_land_iav_obs    ()       observed value
+        gamma_land_iav_obs_se ()       its standard error
+    Pass it as build_gamma_land_model(..., iav=read_gamma_iav()).
+    `source` can be the export URL (default) or a local .xlsx path.
+    """
+    df = pd.read_excel(source, sheet_name=IAV_TAB, header=None)
+    ds = _parse_gamma_iav(df)
+    ds.attrs["source"] = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}"
+    ds.attrs["sheet_tab"] = IAV_TAB
     return ds
 
 
