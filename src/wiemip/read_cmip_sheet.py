@@ -16,10 +16,14 @@ Four tabs are parsed onto a common ``model`` dimension:
   - gamma_land_iav    : interannual-variability gamma_land (GtC/yr/K), with OBS
   - ocean predictors  : emergent-constraint predictors for ocean uptake, with obs
 
-plus one tab on its own ``factorial_run`` dimension:
-  - Non-WIEMIP factorial : land beta/gamma at 2x and 4xCO2 from process
-                           ensembles (ACCESS-ESM C/CN/CNP, UKESM1-1 on/off
-                           runs, ...); source in coord ``factorial_source``
+plus, from one more tab, only selected process factorials:
+  - Non-WIEMIP factorial : eta and tropical/extratropical delta of the
+                           UKESM1-1 _nodgvm (veg), _no_Nlim (nitrogen) and
+                           _fire (fire) runs, and the global eta of the
+                           ACCESS-ESM_CN (nitrogen) run (its deltas are NaN),
+                           as pseudo-WIEMIP factorials on a ``factorial``
+                           dimension (same variables as
+                           read_wiemip_factorials), for ``factorials=ds``
 
 Land beta/gamma for 30S-30N are read as ``beta_tropics``/``gamma_tropics``;
 ``beta_extratropics``/``gamma_extratropics`` are computed as the global
@@ -212,49 +216,126 @@ def _parse_ocean_predictors(df):
     return ds
 
 
+# Runs read from the Non-WIEMIP factorial tab:
+#   sheet run name -> (factorial_model, lookup-table process, deltas required?)
+# The sheet's eta/delta columns are already "process on vs off" for each
+# (the UKESM1-1 _nodgvm/_no_Nlim runs switch a process off, _fire switches it
+# on; ACCESS-ESM_CN vs ACCESS-ESM_C switches nitrogen on). ACCESS-ESM_CN has
+# only a global eta in the sheet, so its deltas are NaN and it is used only
+# in the beta_land branch. The nitrogen runs are labelled with their CMIP
+# names (UKESM1-1_no_Nlim -> UKESM1-0-LL, ACCESS-ESM_CN -> ACCESS-ESM1-5), so
+# they inform that ESM's own nitrogen strength; the UKESM1-1 veg and fire runs
+# stay "UKESM1-1" (an independent land model). Run names are matched
+# case-insensitively.
+NONWIEMIP_FACTORIALS = {
+    "UKESM1-1_nodgvm": ("UKESM1-1", "veg", True),
+    "UKESM1-1_no_Nlim": ("UKESM1-0-LL", "nitrogen", True),
+    "UKESM1-1_fire": ("UKESM1-1", "fire", True),
+    "ACCESS-ESM_CN": ("ACCESS-ESM1-5", "nitrogen", False),
+}
+
+
 def _parse_nonwiemip_factorial(df):
-    """Process-ensemble (non-WIE-MIP) factorial runs, on their own
-    `factorial_run` dimension (they are model configurations, not CMIP ESMs,
-    so they are kept off the `model` dimension)."""
+    """Selected process factorials from the Non-WIEMIP factorial tab, as
+    pseudo-WIEMIP factorial experiments.
+
+    Only the runs in NONWIEMIP_FACTORIALS are read (UKESM1-1 _nodgvm (veg),
+    _no_Nlim (nitrogen), _fire (fire); ACCESS-ESM_CN (nitrogen)), and only
+    their "Global eta", "Tropical delta" and "Extratropical delta" columns.
+    ACCESS-ESM_CN has no deltas in the sheet, so they are NaN (the gamma_land
+    branch skips it). The result has the same layout as
+    wiemip.read_wiemip_sheet.read_wiemip_factorials(), on a `factorial`
+    dimension, so it goes straight into the model builders' `factorials=`
+    (add_factorial_information, which fits the scatter sigma_bl itself):
+
+        eta                       beta_on / beta_off
+        log_beta_ratio            log(eta)
+        gamma_diff_tropics        gamma_on - gamma_off, 30S-30N (PgC/K)
+        gamma_diff_extratropics   gamma_on - gamma_off, outside 30S-30N
+        gamma_diff                tropics + extratropics
+        factorial_model           "UKESM1-1" for veg/fire (not a CMIP `model`
+                                  name, so those process strengths are
+                                  integrated out as for an independent land
+                                  model); "UKESM1-0-LL" / "ACCESS-ESM1-5" for
+                                  the nitrogen runs (CMIP models, so they
+                                  constrain that ESM's own nitrogen strength)
+        factorial_process         veg / nitrogen / fire
+        factorial_sheet_name      the run name in the sheet
+    """
     h = _header_row(df, label="MODEL")
     header = df.iloc[h].astype(str).str.strip().str.lower()
     body = df.iloc[h + 1:].dropna(subset=[0])
-    runs = body.iloc[:, 0].astype(str).str.strip().values
+    runs = body.iloc[:, 0].astype(str).str.strip()
 
-    # sheet header -> (variable name, units, long_name)
-    cols = {
-        "beta_l_4xco2":  ("beta_land_4xCO2",  "PgC/ppm", "land beta at 4xCO2"),
-        "gamma_l_4xco2": ("gamma_land_4xCO2", "PgC/K",   "land gamma at 4xCO2"),
-        "beta_l_2xco2":  ("beta_land_2xCO2",  "PgC/ppm", "land beta at 2xCO2"),
-        "gamma_l_2xco2": ("gamma_land_2xCO2", "PgC/K",   "land gamma at 2xCO2"),
-    }
-    missing = [k for k in ("source", *cols) if k not in header.values]
-    if missing:
-        raise ValueError(f"Non-WIEMIP factorial: missing columns {missing}")
-    col = {name: int(np.flatnonzero(header.values == name)[0]) for name in ("source", *cols)}
+    def _col(name):
+        hits = np.flatnonzero(header.values == name)
+        if len(hits) == 0:
+            raise ValueError(f"Non-WIEMIP factorial: no column '{name}'")
+        return int(hits[0])
 
-    ds = xr.Dataset(
+    cols = {"eta": _col("global eta"),
+            "gamma_diff_tropics": _col("tropical delta"),
+            "gamma_diff_extratropics": _col("extratropical delta")}
+
+    # Pick the rows by run name, case-insensitive
+    runs_lc = runs.str.lower()
+    names, wmodels, procs, vals = [], [], [], {k: [] for k in cols}
+    for run, (wmodel, proc, need_delta) in NONWIEMIP_FACTORIALS.items():
+        hit = runs_lc == run.lower()
+        if hit.sum() != 1:
+            raise ValueError(f"Non-WIEMIP factorial: expected one {run} row, "
+                             f"found {int(hit.sum())}")
+        row = {k: float(_to_float(body.loc[hit].iloc[:, c]).iloc[0]) for k, c in cols.items()}
+        required = list(cols) if need_delta else ["eta"]
+        missing = [k for k in required if np.isnan(row[k])]
+        if missing:
+            raise ValueError(f"Non-WIEMIP factorial: {run} is missing {', '.join(missing)}")
+        if row["eta"] <= 0:
+            raise ValueError(f"Non-WIEMIP factorial: {run} eta must be > 0")
+        names.append(runs[hit].iloc[0])
+        wmodels.append(wmodel)
+        procs.append(proc)
+        for k in cols:
+            vals[k].append(row[k])
+    vals = {k: np.array(v) for k, v in vals.items()}
+
+    trop, extra = vals["gamma_diff_tropics"], vals["gamma_diff_extratropics"]
+
+    def attrs(units, long_name, region):
+        return {"units": units, "long_name": long_name, "region": region,
+                "sheet_tab": "Non-WIEMIP factorial"}
+
+    return xr.Dataset(
         {
-            var: ("factorial_run", _to_float(body.iloc[:, col[key]]).values,
-                  {"units": units, "long_name": long_name,
-                   "sheet_tab": "Non-WIEMIP factorial"})
-            for key, (var, units, long_name) in cols.items()
+            "eta": ("factorial", vals["eta"], attrs("1", "beta_on / beta_off", "global")),
+            "log_beta_ratio": ("factorial", np.log(vals["eta"]),
+                               attrs("1", "log(beta_on / beta_off): estimate of log eta_p,w", "global")),
+            "gamma_diff_tropics": ("factorial", trop,
+                                   attrs("PgC/K", "gamma_on - gamma_off (global T)", "30S-30N")),
+            "gamma_diff_extratropics": ("factorial", extra,
+                                        attrs("PgC/K", "gamma_on - gamma_off (global T)",
+                                              "outside 30S-30N")),
+            "gamma_diff": ("factorial", trop + extra,
+                           {**attrs("PgC/K", "gamma_on - gamma_off (global T)", "global"),
+                            "derived": "gamma_diff_tropics + gamma_diff_extratropics"}),
         },
         coords={
-            "factorial_run": runs,
-            "factorial_source": ("factorial_run",
-                                 body.iloc[:, col["source"]].fillna("").astype(str).str.strip().values),
+            "factorial": [f"{m}/{p}" for m, p in zip(wmodels, procs)],
+            "factorial_model": ("factorial", np.array(wmodels, dtype=object)),
+            "factorial_process": ("factorial", np.array(procs, dtype=object)),
+            "factorial_sheet_name": ("factorial", np.array(names, dtype=object)),
         },
     )
-    return ds
 
 
 def read_cmip_sheet(source=EXPORT_URL):
     """Return an xarray.Dataset with the tabs merged on `model`.
 
-    The Non-WIEMIP factorial runs are on a separate `factorial_run`
-    dimension (variables beta_land_2xCO2, gamma_land_2xCO2, beta_land_4xCO2,
-    gamma_land_4xCO2; coordinate factorial_source).
+    From the Non-WIEMIP factorial tab only the UKESM1-1 etas and deltas
+    and the ACCESS-ESM_CN (nitrogen) global eta are read, as pseudo-WIEMIP factorials on a `factorial` dimension (eta,
+    log_beta_ratio, gamma_diff_tropics, gamma_diff_extratropics, gamma_diff;
+    coords factorial_model, factorial_process): pass the Dataset as
+    `factorials=` to build_beta_land_model / build_gamma_land_model.
 
     `source` can be the export URL (default) or a local .xlsx path.
     """

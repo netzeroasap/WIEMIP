@@ -4,7 +4,8 @@ Read the WIEMIP land beta/gamma data and the priors from the shared Google Sheet
 Sheet: https://docs.google.com/spreadsheets/d/1LZzbDUE23DCf-s3WLQidOnRoz1OkKCxO
 
 Two tabs are parsed onto a common ``model`` dimension by ``read_wiemip_sheet()``:
-  - WIEMIP baseline           : land beta & gamma, global and 30S-30N
+  - WIEMIP baseline           : land beta & gamma, global and 30S-30N, and
+                                global vegetation carbon (``cveg``, PgC)
   - WIEMIP process inclusion  : 0/1 flags for which processes each land model
                                 includes, returned as ``lookup_table`` (dims
                                 process, model); "?" (unknown) -> NaN
@@ -27,6 +28,7 @@ Beta is GLOBAL, gamma is REGIONAL:
                             global); only in blocks that have these columns
                             (currently nitrogen and fire), NaN elsewhere
   - log_cveg_ratio          = log(cveg_on / cveg_off), computed here
+  - cveg_diff               = cveg_on - cveg_off (PgC), computed here
   - log_cveg_ratio_sheet    the sheet's own "log cVeg ratio" column; a warning
                             lists experiments where it disagrees with the
                             computed value
@@ -60,7 +62,7 @@ PROCESS_TAB = "WIEMIP process inclusion"
 FACTORIAL_TAB = "WIEMIP factorials"
 
 # Block titles in the factorials tab -> lookup-table process. A title with a
-# parenthesised suffix, e.g. "Permafrost (pinc-pather)", is a variant of that
+# parenthesised suffix, e.g. "Permafrost (pinc-panther)", is a variant of that
 # process: it keeps the process and the suffix goes into the label.
 FACTORIAL_PROCESSES = {
     "permafrost": "permafrost",
@@ -68,6 +70,9 @@ FACTORIAL_PROCESSES = {
     "nitrogen": "nitrogen",
     "dynamic veg": "veg",
 }
+# Variant of the permafrost block used when use_pinc_panther=True; otherwise
+# the plain "Permafrost" block is used. Only one is read, named "permafrost".
+PINC_PANTHER_VARIANT = "pinc-panther"
 # Column headers within each block (required in every block)
 FACTORIAL_COLUMNS = {
     "global eta": "eta",
@@ -112,6 +117,7 @@ def _parse_wiemip_baseline(df):
         "BETA (GLOBAL)":   ("beta_land",     "PgC/ppm", "land beta, global"),
         "GAMMA (GLOBAL)":  ("gamma_land",    "PgC/K",   "land gamma, global"),
         "GAMMA (30S-30N)": ("gamma_tropics", "PgC/K",   "land gamma, 30S-30N (global T)"),
+        "GLOBAL CVEG (PGC)": ("cveg",        "PgC",     "vegetation carbon, global"),
     }
     missing = [k for k in cols if k not in hdr.values]
     if missing:
@@ -179,7 +185,7 @@ def _match_model(name, baseline_models):
 
 
 def _factorial_block_process(title):
-    """'Dynamic Veg' -> ('veg', ''); 'Permafrost (pinc-pather)' -> ('permafrost', 'pinc-pather')."""
+    """'Dynamic Veg' -> ('veg', ''); 'Permafrost (pinc-panther)' -> ('permafrost', 'pinc-panther')."""
     t = str(title).strip()
     variant = ""
     if "(" in t and t.endswith(")"):
@@ -190,8 +196,14 @@ def _factorial_block_process(title):
     return FACTORIAL_PROCESSES[key], variant
 
 
-def _parse_wiemip_factorials(df, baseline_models=()):
+def _parse_wiemip_factorials(df, baseline_models=(), use_pinc_panther=False):
     """On/off experiments -> Dataset on a `factorial` dimension.
+
+    Only one permafrost block is read: the plain "Permafrost" block if
+    `use_pinc_panther` is False, or "Permafrost (pinc-panther)" if True. Either
+    way its process is "permafrost" with no variant in the label. From the
+    pinc-panther block only "Extratropical delta" is read; eta and the tropical
+    delta are set to NaN.
 
     The tab has one block of columns per process, side by side:
         <Process> | Global eta | Tropical delta | Extratropical delta
@@ -210,6 +222,12 @@ def _parse_wiemip_factorials(df, baseline_models=()):
     for _, c_eta in hits[hits[:, 0] == h]:
         c0 = int(c_eta) - 1  # block title / model-name column
         proc, variant = _factorial_block_process(cells.iat[h, c0])
+        if proc == "permafrost":
+            is_pinc = variant.lower() == PINC_PANTHER_VARIANT
+            if is_pinc != use_pinc_panther or (variant and not is_pinc):
+                continue
+            variant = ""
+        pinc_only_extratropics = proc == "permafrost" and use_pinc_panther
         # this block's columns: up to the next blank header cell
         col = {}
         c = c0 + 1
@@ -224,16 +242,24 @@ def _parse_wiemip_factorials(df, baseline_models=()):
             raise ValueError(f"{FACTORIAL_TAB}: block '{cells.iat[h, c0]}' missing columns {missing}")
         for r in range(h + 1, df.shape[0]):
             name = cells.iat[r, c0]
-            if name == "":
-                break
+            if name == "":  # blank rows can occur inside a block
+                continue
             vals = {v: _to_float(pd.Series([df.iat[r, cc]])).iloc[0] for v, cc in col.items()}
             for v in FACTORIAL_OPTIONAL_COLUMNS.values():
                 vals.setdefault(v, np.nan)
+            if pinc_only_extratropics:
+                # pinc-panther is an extratropical permafrost correction: only its
+                # "Extratropical delta" column is data (the eta and tropical columns
+                # are placeholder zeros), so the others are left missing.
+                vals["eta"] = vals["gamma_diff_tropics"] = np.nan
             if any(np.isfinite(vals[v]) for v in FACTORIAL_COLUMNS.values()):
                 rows.append({"name": name, "process": proc, "variant": variant, **vals})
 
     if not rows:
         raise ValueError(f"{FACTORIAL_TAB}: no factorial experiments found")
+    if not any(r["process"] == "permafrost" for r in rows):
+        which = f"Permafrost ({PINC_PANTHER_VARIANT})" if use_pinc_panther else "Permafrost"
+        raise ValueError(f"{FACTORIAL_TAB}: no '{which}' block found")
     tab = pd.DataFrame(rows)
     matched = [_match_model(n, baseline_models) for n in tab["name"]]
     models = [m if m is not None else n.replace("_", "-") for m, n in zip(matched, tab["name"])]
@@ -267,7 +293,7 @@ def _parse_wiemip_factorials(df, baseline_models=()):
         return {"units": units, "long_name": long_name, "region": region,
                 "sheet_tab": FACTORIAL_TAB}
 
-    return xr.Dataset(
+    ds = xr.Dataset(
         {
             "eta": ("factorial", eta,
                     attrs("1", "beta_on / beta_off", "global")),
@@ -285,6 +311,9 @@ def _parse_wiemip_factorials(df, baseline_models=()):
                         attrs("PgC", "vegetation carbon, process on", "global")),
             "cveg_off": ("factorial", cv_off,
                          attrs("PgC", "vegetation carbon, process off", "global")),
+            "cveg_diff": ("factorial", cv_on - cv_off,
+                          {**attrs("PgC", "cveg_on - cveg_off", "global"),
+                           "derived": "cveg_on - cveg_off"}),
             "log_cveg_ratio": ("factorial", cv_ratio,
                                {**attrs("1", "log(cveg_on / cveg_off)", "global"),
                                 "derived": "log(cveg_on / cveg_off)"}),
@@ -300,10 +329,15 @@ def _parse_wiemip_factorials(df, baseline_models=()):
             "factorial_in_baseline": ("factorial", np.array([m is not None for m in matched])),
         },
     )
+    ds.attrs["permafrost_block"] = (f"Permafrost ({PINC_PANTHER_VARIANT})"
+                                    if use_pinc_panther else "Permafrost")
+    return ds
 
 
-def read_wiemip_factorials(source=EXPORT_URL, baseline_models=None):
+def read_wiemip_factorials(source=EXPORT_URL, baseline_models=None, use_pinc_panther=False):
     """Return the WIEMIP factorials tab as a Dataset on `factorial`.
+
+    `use_pinc_panther` picks the permafrost block (see read_wiemip_sheet).
 
     Model names are mapped onto `baseline_models` (default: the models in
     the WIEMIP baseline tab). `source` can be the export URL or a local .xlsx.
@@ -311,17 +345,21 @@ def read_wiemip_factorials(source=EXPORT_URL, baseline_models=None):
     sheets = pd.read_excel(source, sheet_name=[BASELINE_TAB, FACTORIAL_TAB], header=None)
     if baseline_models is None:
         baseline_models = _parse_wiemip_baseline(sheets[BASELINE_TAB]).model.values
-    return _parse_wiemip_factorials(sheets[FACTORIAL_TAB], baseline_models)
+    return _parse_wiemip_factorials(sheets[FACTORIAL_TAB], baseline_models, use_pinc_panther)
 
 
-def read_wiemip_sheet(source=EXPORT_URL):
+def read_wiemip_sheet(source=EXPORT_URL, use_pinc_panther=False):
     """Return an xarray.Dataset with the WIEMIP baseline and process-inclusion
     tabs merged on `model`, plus the factorials tab on `factorial`.
 
     Variables: beta_land (global), gamma_land, gamma_tropics,
-    gamma_extratropics (model), lookup_table (process, model),
+    gamma_extratropics, cveg (global, PgC) (model), lookup_table (process, model),
     eta, log_beta_ratio (global), gamma_diff_tropics, gamma_diff_extratropics,
     gamma_diff (global) (factorial).
+
+    `use_pinc_panther` picks which permafrost factorials are read, both
+    stored as process "permafrost": False (default) reads the "Permafrost"
+    block (col V); True reads "Permafrost (pinc-panther)" (col AA) instead.
 
     `source` can be the export URL (default) or a local .xlsx path.
     """
@@ -331,7 +369,8 @@ def read_wiemip_sheet(source=EXPORT_URL):
     ds = xr.merge(
         [baseline,
          _parse_wiemip_process_inclusion(sheets[PROCESS_TAB]),
-         _parse_wiemip_factorials(sheets[FACTORIAL_TAB], baseline.model.values)],
+         _parse_wiemip_factorials(sheets[FACTORIAL_TAB], baseline.model.values,
+                                  use_pinc_panther)],
         join="outer", combine_attrs="drop_conflicts",
     )
     ds.attrs["source"] = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}"
