@@ -94,22 +94,11 @@ For a published result, use a frozen snapshot rather than the live sheet.
 
 ## Data
 
-All inputs are read from one Google Sheet
-([link](https://docs.google.com/spreadsheets/d/1LZzbDUE23DCf-s3WLQidOnRoz1OkKCxO)),
-exported as `.xlsx`:
+CMIP inputs are read from `data/CMIP_data.xlsx". Change the PRIORS tab
+to use different priors and hyperpriors.
 
-| Tab | Reader | Contents |
-|---|---|---|
-| `beta_gamma` | `read_cmip_sheet` | CMIP6 β and γ (global and regional) |
-| `process_inclusion` | `read_cmip_sheet` | which processes each ESM includes |
-| `gamma_land_iav` | `read_cmip_sheet` | IAV sensitivity per ESM, and the observed value |
-| `WIEMIP baseline` | `read_wiemip_sheet` | WIEMIP all-process β (global) and γ (tropics, extratropics) |
-| `WIEMIP process inclusion` | `read_wiemip_sheet` | which processes each land model includes (`?` = unknown) |
-| `WIEMIP factorials` | `read_wiemip_sheet` | on/off experiments: η, regional Δγ, vegetation carbon on/off |
-| `PRIORS` | `read_priors_sheet` | prior for every parameter |
-
-Models with missing values or unknown process flags are dropped from a fit,
-and the model builders list them in a `DroppedModelsWarning`.
+Earth system models with missing values or unknown process flags are dropped from a fit,
+and the (statistical) model builders list them in a `DroppedModelsWarning`.
 
 ---
 
@@ -133,7 +122,10 @@ and the model builders list them in a `DroppedModelsWarning`.
 
 ## Citation
 
-*TODO: paper reference and data DOI.*
+For CMIP: Marvel et al, Constraining terrestrial carbon cycle
+processes with CMIP (submitted)
+
+For WIEMIP: Varney et al, in prep
 
 ## License
 
