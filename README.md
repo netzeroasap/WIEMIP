@@ -129,4 +129,4 @@ For WIEMIP: Varney et al, in prep
 
 ## License
 
-*TODO
+[License](LICENSE.md)
