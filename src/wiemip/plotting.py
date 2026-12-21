@@ -6,7 +6,7 @@ import seaborn as sns
 
 def delta_forest(post, prior=None, lookup=None, ax=None, xlim=(-80, 35),
                  processes=("nitrogen", "fire", "veg", "permafrost"),
-                 labels=None, colors=None):
+                 labels=None, colors=None, process_labels=True):
     """Tropics, extratropics and their global sum for every additive process:
     posterior (coloured) over the prior (gray band).
 
@@ -20,6 +20,9 @@ def delta_forest(post, prior=None, lookup=None, ax=None, xlim=(-80, 35),
     labels : one legend label per fit (default "fit 1", "fit 2", ...).
     colors : one colour per fit (default seaborn "colorblind"). With a single
              fit the colours are by region, as before.
+    process_labels : True (default) to head each block with the process name
+             (and its "(in n/M ESMs)" count if lookup is given); False to
+             leave the headings out.
     """
     posts = list(post) if isinstance(post, (list, tuple)) else [post]
     posts = [getattr(p, "posterior", p) for p in posts]
@@ -52,8 +55,9 @@ def delta_forest(post, prior=None, lookup=None, ax=None, xlim=(-80, 35),
         if lookup is not None:
             n_in = int(np.nansum(lookup.sel(process=p).values))
             head += f"  (in {n_in}/{lookup.sizes['model']} ESMs)"
-        ax.text(xlim[0], y - 0.25 - (0.15 if multi else 0), head,
-                fontsize=9, fontweight="bold", va="center", ha="left", color="0.15")
+        if process_labels:
+            ax.text(xlim[0], y - 0.25 - (0.15 if multi else 0), head,
+                    fontsize=9, fontweight="bold", va="center", ha="left", color="0.15")
         for name in reg:
             y -= 1 + (0.3 if multi else 0)
             ticks.append(y); ylabels.append(name)
@@ -86,7 +90,7 @@ def delta_forest(post, prior=None, lookup=None, ax=None, xlim=(-80, 35),
     ax.set_xlim(*xlim); ax.set_ylim(y + 0.4, 0.3)
     ax.tick_params(axis="y", length=0)
     for side in ("top", "right", "left"): ax.spines[side].set_visible(False)
-    ax.set_xlabel(r"$\delta$ (PgC/K)")
+    ax.set_xlabel(r"$\delta$ (PgC/°C)")
     note = "posterior: median, 66% (thick), 90% (thin)"
     if prior is not None:
         note += ";  gray: prior 66% / 90%"
@@ -335,9 +339,9 @@ def beta_prior_posterior(trace, prior, ds, xlim=(0, 3.5), **kw):
                                   prior_pdf=pdf, xlim=xlim, clip=(0, None), **kw)
 
 
-_GAMMA_DATA = {"gamma_land": ("gamma_land", r"$\gamma$ (PgC/K)"),
-               "gamma_land_tropics": ("gamma_tropics", r"$\gamma_t$ (PgC/K)"),
-               "gamma_land_extratropics": ("gamma_extratropics", r"$\gamma_x$ (PgC/K)")}
+_GAMMA_DATA = {"gamma_land": ("gamma_land", r"$\gamma$ (PgC/°C)"),
+               "gamma_land_tropics": ("gamma_tropics", r"$\gamma_t$ (PgC/°C))"),
+               "gamma_land_extratropics": ("gamma_extratropics", r"$\gamma_x$ (PgC/°C))")}
 
 
 def gamma_prior_posterior(trace, prior, ds, var="gamma_land", **kw):

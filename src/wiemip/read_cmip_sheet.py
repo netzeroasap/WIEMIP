@@ -15,6 +15,7 @@ Four tabs are parsed onto a common ``model`` dimension:
                         NaN for models not listed in the tab
   - gamma_land_iav    : interannual-variability gamma_land (GtC/yr/K), with OBS
   - ocean predictors  : emergent-constraint predictors for ocean uptake, with obs
+                        (optional: skipped if the tab is absent)
 
 plus, from one more tab, only selected process factorials:
   - Non-WIEMIP factorial : eta and tropical/extratropical delta of the
@@ -344,9 +345,12 @@ def read_cmip_sheet(source=EXPORT_URL):
         _parse_beta_gamma(sheets["beta_gamma"]),
         _parse_process_inclusion(sheets["process_inclusion"]),
         _parse_gamma_iav(sheets["gamma_land_iav"]),
-        _parse_ocean_predictors(sheets["ocean predictors"]),
         _parse_nonwiemip_factorial(sheets["Non-WIEMIP factorial"]),
     ]
+    # Ocean emergent-constraint predictors are optional (not in the trimmed
+    # local copy data/CMIP_data.xlsx)
+    if "ocean predictors" in sheets:
+        parts.append(_parse_ocean_predictors(sheets["ocean predictors"]))
     # Outer join on model: models missing from a tab get NaN
     ds = xr.merge(parts, join="outer", combine_attrs="drop_conflicts")
     for flag in ("use_land", "use_ocean"):
